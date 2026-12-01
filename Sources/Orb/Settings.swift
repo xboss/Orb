@@ -64,7 +64,7 @@ struct SettingsView: View {
                     Button("取消校准") { c.stop("校准已取消。") }
                     Button("完成校准") { c.finishProbe() }.buttonStyle(.borderedProminent)
                 } else {
-                    Button("开始校准") { c.beginProbe() }.disabled(!adjustable || c.candidate == nil || !c.listenGranted)
+                    Button(c.hasCalibration ? "重新校准" : "开始校准") { c.beginProbe() }.disabled(!adjustable || c.candidate == nil || !c.listenGranted)
                 }
             }.font(.callout)
             if c.mode == .probe || !c.seenButtons.isEmpty {
@@ -74,7 +74,7 @@ struct SettingsView: View {
                         Spacer()
                     }
                     Text("已观察按键：\(c.seenButtons.sorted().map(String.init).joined(separator: ", "))").foregroundStyle(.secondary)
-                    Text("已确认物理键：\(c.learnedPositions.count)/4").foregroundStyle(.secondary)
+                    Text(c.hasCalibration && c.mode != .probe ? "校准已完成 · 无需重复学习" : "已确认物理键：\(c.learnedPositions.count)/4").foregroundStyle(.secondary)
                 }.font(.caption).padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             }
         }
@@ -92,7 +92,7 @@ struct SettingsView: View {
     private var buttonsSection: some View {
         VStack(alignment: .leading, spacing: 9) {
             Text("按键映射").font(.headline)
-            Text("校准时请用触控板点击「学习」，再按下并释放对应物理按键。四个位置必须分别学习，不能仅使用默认编号。")
+            Text("首次校准时请用触控板点击「学习」，再按下并释放对应物理按键。校准成功后自动保存，修改按键功能无需重新校准。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 22) {
                 ballDiagram.frame(width: 160, height: 160)
@@ -101,7 +101,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
                                 Text(b.position.title).frame(width: 32, alignment: .leading)
-                                Text("HID \(b.usage)").monospacedDigit().frame(width: 56, alignment: .leading)
+                                Text("HID \(c.displayedUsage(b))").monospacedDigit().frame(width: 56, alignment: .leading)
                                 Picker("", selection: $b.action) {
                                     ForEach(Action.allCases) { action in Text(action.title).tag(action) }
                                 }.labelsHidden().disabled(!editable)

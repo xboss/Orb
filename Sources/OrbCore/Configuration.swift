@@ -98,7 +98,30 @@ public struct Configuration: Codable, Equatable {
     ]
     public var pointer = PointerSettings()
     public var scroll = ScrollSettings()
+    // Optional for backward compatibility with configuration files from 0.1.0-0.1.2.
+    // These records are hardware facts, not user preferences.
+    public var calibrations: [DeviceCalibration]? = nil
     public init() {}
+
+    public mutating func applyCalibration(_ calibration: ButtonCalibration) {
+        guard calibration.isComplete else { return }
+        for i in buttons.indices {
+            if let usage = calibration.mapping[buttons[i].position] { buttons[i].usage = usage }
+        }
+    }
+
+    public mutating func rememberCalibration(_ record: DeviceCalibration, unambiguous: Bool) {
+        var records = calibrations ?? []
+        records.removeAll { $0.identity == record.identity }
+        if unambiguous { records.append(record) }
+        calibrations = records
+    }
+
+    public mutating func resetPreferences() {
+        let records = calibrations
+        self = Configuration()
+        calibrations = records
+    }
 
     public func validate() throws {
         guard schemaVersion == 1 else { throw ConfigError("不支持此配置版本") }

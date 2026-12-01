@@ -13,6 +13,7 @@ struct Candidate: Identifiable {
     let vendor: Int
     let product: Int
     let transport: String
+    let identity: DeviceIdentity
     let usages: [Int]
     let relativeX: Bool
     let relativeY: Bool
@@ -87,8 +88,15 @@ final class HIDCatalog {
             if buttons.count < 4 { reasons.append("fewer than four standard button usages") }
             if !registryOK { reasons.append("invalid registry service ID") }
             if reasons.isEmpty {
+                // The input layout is stable across reconnection of the same
+                // interface; include report IDs so different layouts never share calibration.
+                let layout = input.map { e in
+                    "\(IOHIDElementGetType(e).rawValue)/\(IOHIDElementGetReportID(e))/\(IOHIDElementGetUsagePage(e))/\(IOHIDElementGetUsage(e))/\(IOHIDElementIsRelative(e))/\(IOHIDElementGetLogicalMin(e))/\(IOHIDElementGetLogicalMax(e))"
+                }
+                let identity = DeviceIdentity(vendor: vendor, product: product, name: name,
+                                              transport: transport, serial: str("SerialNumber"), inputLayout: layout)
                 results.append(Candidate(id: id, device: d, name: name.isEmpty ? "Kensington HID Mouse" : name,
-                                         vendor: vendor, product: product, transport: transport,
+                                         vendor: vendor, product: product, transport: transport, identity: identity,
                                          usages: buttons.sorted(), relativeX: true, relativeY: true))
                 details.append("  ELIGIBLE")
             } else {

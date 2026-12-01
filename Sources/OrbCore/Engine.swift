@@ -163,6 +163,12 @@ public struct ButtonCalibration {
     private var candidate: Int?
     private var ambiguous = false
     public init() {}
+    public init?(restoring mapping: [Position: Int]) {
+        guard Set(mapping.keys) == Set(Position.allCases),
+              Set(mapping.values).count == Position.allCases.count,
+              mapping.values.allSatisfy({ (1...32).contains($0) }) else { return nil }
+        self.mapping = mapping
+    }
     public var isComplete: Bool { mapping.count == Position.allCases.count && pressed.isEmpty && waiting == nil }
 
     public mutating func begin(_ position: Position) -> Bool {

@@ -170,3 +170,91 @@ extension OrbCoreTests {
         XCTAssertFalse(s.isArrow)
     }
 }
+
+extension OrbCoreTests {
+    private func testDevice(transport: String = "USB", serial: String = "", layout: [String] = ["X", "Y", "Wheel", "Buttons"]) -> DeviceIdentity {
+        DeviceIdentity(vendor: 0x047d, product: 1234, name: "SlimBlade Pro", transport: transport, serial: serial, inputLayout: layout)
+    }
+    private func learnedCalibration() throws -> ButtonCalibration {
+        // Non-default hardware mapping is essential for testing reset behavior.
+        let mapping: [Position: Int] = [.topLeft: 1, .topRight: 2, .bottomLeft: 3, .bottomRight: 4]
+        var learned = ButtonCalibration()
+        for (position, usage) in mapping {
+            XCTAssertTrue(learned.begin(position))
+            _ = learned.change(usage: usage, down: true)
+            XCTAssertEqual(learned.change(usage: usage, down: false), .learned(position, usage))
+        }
+        return learned
+    }
+    func testLegacyConfigurationHasNoCalibrationProof() throws {
+        let legacy = Configuration()
+        let data = try JSONEncoder().encode(legacy)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(object["calibrations"])
+        let decoded = try JSONDecoder().decode(Configuration.self, from: data)
+        XCTAssertNil(decoded.calibrations)
+        XCTAssertNil(DeviceCalibration.matching(decoded.calibrations ?? [], identity: testDevice(), connected: [testDevice()], availableUsages: [1,2,3,4]))
+    }
+    func testCalibrationRoundTripAndRestoreAfterRestart() throws {
+        let identity = testDevice(), learned = try learnedCalibration()
+        let record = try XCTUnwrap(DeviceCalibration(identity: identity, calibration: learned, availableUsages: [1,2,3,4], observedMotionAndWheel: true))
+        var c = Configuration(); c.buttons[0].action = .copy; c.pointer.lowGain = 0.55
+        c.applyCalibration(learned); c.rememberCalibration(record, unambiguous: true)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try JSONEncoder().encode(c).write(to: url, options: .atomic)
+        var loaded = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: url))
+        try loaded.validate()
+        let restored = try XCTUnwrap(DeviceCalibration.matching(loaded.calibrations ?? [], identity: identity, connected: [identity], availableUsages: [1,2,3,4]))
+        loaded.applyCalibration(restored)
+        XCTAssertTrue(restored.matches(loaded.buttons)); XCTAssertEqual(loaded, c)
+        XCTAssertEqual(loaded.buttons[0].action, .copy); XCTAssertEqual(loaded.pointer.lowGain, 0.55)
+    }
+    func testChangingPreferencesDoesNotInvalidateCalibration() throws {
+        let learned = try learnedCalibration(); var c = Configuration(); c.applyCalibration(learned)
+        c.buttons[0].action = .paste; c.pointer.lowGain = 0.45; c.scroll.smooth = false
+        XCTAssertTrue(learned.matches(c.buttons)); try c.validate()
+    }
+    func testResetPreferencesPreservesCalibrationRecords() throws {
+        let identity = testDevice(), learned = try learnedCalibration()
+        let record = try XCTUnwrap(DeviceCalibration(identity: identity, calibration: learned, availableUsages: [1,2,3,4], observedMotionAndWheel: true))
+        var c = Configuration(); c.applyCalibration(learned); c.rememberCalibration(record, unambiguous: true)
+        c.buttons[0].action = .copy; c.pointer.lowGain = 0.8
+        c.resetPreferences()
+        let restored = try XCTUnwrap(DeviceCalibration.matching(c.calibrations ?? [], identity: identity, connected: [identity], availableUsages: [1,2,3,4]))
+        c.applyCalibration(restored)
+        XCTAssertEqual(c.buttons[0].action, .previousSpace); XCTAssertEqual(c.pointer, PointerSettings())
+        XCTAssertTrue(restored.matches(c.buttons)); XCTAssertEqual(c.calibrations, [record]); try c.validate()
+    }
+    func testCalibrationRejectsChangedDeviceOrAmbiguousInterface() throws {
+        let identity = testDevice(), learned = try learnedCalibration()
+        let record = try XCTUnwrap(DeviceCalibration(identity: identity, calibration: learned, availableUsages: [1,2,3,4], observedMotionAndWheel: true))
+        for other in [testDevice(transport: "Bluetooth"), testDevice(serial: "other"), testDevice(layout: ["changed"])] {
+            XCTAssertNil(DeviceCalibration.matching([record], identity: other, connected: [other], availableUsages: [1,2,3,4]))
+        }
+        XCTAssertNil(DeviceCalibration.matching([record], identity: identity, connected: [identity,identity], availableUsages: [1,2,3,4]))
+        XCTAssertNil(DeviceCalibration.matching([record,record], identity: identity, connected: [identity], availableUsages: [1,2,3,4]))
+        XCTAssertNil(record.restore(availableUsages: [1,2,3,5]))
+        XCTAssertEqual(identity, testDevice(layout: ["Buttons", "Wheel", "Y", "X"]))
+    }
+    func testCalibrationMustBeCompleteAndObserveMotionAndWheel() throws {
+        let identity = testDevice(), learned = try learnedCalibration()
+        XCTAssertNil(DeviceCalibration(identity: identity, calibration: ButtonCalibration(), availableUsages: [1,2,3,4], observedMotionAndWheel: true))
+        XCTAssertNil(DeviceCalibration(identity: identity, calibration: learned, availableUsages: [1,2,3,4], observedMotionAndWheel: false))
+        XCTAssertNil(DeviceCalibration(identity: identity, calibration: learned, availableUsages: [1,2,3], observedMotionAndWheel: true))
+        XCTAssertNil(ButtonCalibration(restoring: [.topLeft:1,.topRight:1,.bottomLeft:3,.bottomRight:4]))
+        XCTAssertNil(ButtonCalibration(restoring: [.topLeft:1]))
+    }
+    func testSeparateCalibrationsForConnectionModes() throws {
+        let usb = testDevice(), bt = testDevice(transport: "Bluetooth")
+        let a = try learnedCalibration(), b = try XCTUnwrap(ButtonCalibration(restoring: [.topLeft:3,.topRight:4,.bottomLeft:1,.bottomRight:2]))
+        let recordA = try XCTUnwrap(DeviceCalibration(identity: usb, calibration: a, availableUsages: [1,2,3,4], observedMotionAndWheel: true))
+        let recordB = try XCTUnwrap(DeviceCalibration(identity: bt, calibration: b, availableUsages: [1,2,3,4], observedMotionAndWheel: true))
+        var c = Configuration(); c.rememberCalibration(recordA, unambiguous: true); c.rememberCalibration(recordB, unambiguous: true)
+        XCTAssertEqual(c.calibrations?.count, 2)
+        XCTAssertEqual(DeviceCalibration.matching(c.calibrations ?? [], identity: usb, connected: [usb,bt], availableUsages: [1,2,3,4])?.mapping, a.mapping)
+        XCTAssertEqual(DeviceCalibration.matching(c.calibrations ?? [], identity: bt, connected: [usb,bt], availableUsages: [1,2,3,4])?.mapping, b.mapping)
+        c.rememberCalibration(recordA, unambiguous: false)
+        XCTAssertEqual(c.calibrations, [recordB])
+    }
+}

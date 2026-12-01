@@ -47,9 +47,16 @@ final class Controller: ObservableObject {
     var onModeChange: (() -> Void)?
     var isRunning: Bool { mode == .active || mode == .trial }
     var candidate: Candidate? { candidates.first { $0.id == selectedID } }
+    var hasCalibration: Bool {
+        guard let candidate, calibratedID == selectedID, deviceHasWheel else { return false }
+        return calibration.matches(config.buttons) && Set(calibration.mapping.values).isSubset(of: Set(candidate.usages))
+    }
     var canStart: Bool {
-        mode == .idle && !configLoadFailed && listenGranted && postGranted && hotkeyReady && calibratedID == selectedID &&
-            candidate != nil && calibration.matches(config.buttons)
+        mode == .idle && !configLoadFailed && listenGranted && postGranted && hotkeyReady && hasCalibration
+    }
+    func displayedUsage(_ binding: ButtonBinding) -> Int {
+        if mode == .probe { return calibration.mapping[binding.position] ?? binding.usage }
+        return binding.usage
     }
     static var configURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Orb/config.json")
@@ -101,12 +108,13 @@ final class Controller: ObservableObject {
         candidates = catalog.scan()
         discoveryReport = catalog.report
         selectedID = candidates.contains { $0.id == old } ? old : (candidates.first?.id ?? 0)
-        if old != selectedID { clearCalibration() }
+        if old != selectedID || !hasCalibration { restoreCalibration() }
         if configLoadFailed { return }
         if candidates.isEmpty {
             status = "未发现符合安全条件的 Kensington 鼠标接口。请复制设备诊断；检查连接、权限及 KensingtonWorks。"
-        }
-        else { status = "已发现 \(candidates.count) 个候选设备。选择设备后先校准。" }
+        } else if hasCalibration {
+            status = "设备已校准，可以直接启用 Orb，无需重新学习。"
+        } else { status = "当前设备没有可安全恢复的校准记录，请校准一次。" }
     }
     func copyDiscoveryReport() {
         NSPasteboard.general.clearContents()
@@ -114,7 +122,22 @@ final class Controller: ObservableObject {
     }
     func select(_ id: UInt64) {
         guard mode == .idle, id != selectedID else { return }
-        selectedID = id; clearCalibration(); status = "请校准当前设备。"
+        selectedID = id; restoreCalibration()
+        status = hasCalibration ? "已恢复当前设备的校准。" : "请校准当前设备。"
+    }
+    private func restoreCalibration() {
+        clearCalibration()
+        guard !configLoadFailed, let candidate,
+              let restored = DeviceCalibration.matching(config.calibrations ?? [], identity: candidate.identity,
+                 connected: candidates.map(\.identity), availableUsages: candidate.usages) else { return }
+        config.applyCalibration(restored)
+        activateCalibration(restored, id: candidate.id)
+    }
+    private func activateCalibration(_ value: ButtonCalibration, id: UInt64) {
+        calibration = value; calibratedID = id; deviceHasWheel = true
+        seenX = true; seenY = true; seenWheel = true
+        seenButtons = Set(value.mapping.values); learnedPositions = Set(value.mapping.keys)
+        learning = nil
     }
     private func clearCalibration() {
         calibratedID = nil; calibration = ButtonCalibration(); learnedPositions.removeAll(); deviceHasWheel = false
@@ -129,7 +152,7 @@ final class Controller: ObservableObject {
             try hid.open(candidate, exclusive: false)
             setMode(.probe)
             status = "普通输入仍由 macOS 处理。请用触控板操作界面，依次学习四键、滚球 X/Y、扭转滚动。"
-        } catch { status = error.localizedDescription }
+        } catch { restoreCalibration(); status = error.localizedDescription }
     }
     func learn(_ position: Position) {
         guard mode == .probe else { return }
@@ -138,14 +161,22 @@ final class Controller: ObservableObject {
         status = "请按下轨迹球的\(position.title)物理按键，然后释放。"
     }
     func finishProbe() {
-        guard mode == .probe else { return }
-        do { try config.validate() } catch { status = error.localizedDescription; return }
-        guard calibration.matches(config.buttons), seenX, seenY, seenWheel else {
+        guard mode == .probe, let candidate else { return }
+        guard let record = DeviceCalibration(identity: candidate.identity, calibration: calibration,
+                   availableUsages: candidate.usages, observedMotionAndWheel: seenX && seenY && seenWheel) else {
             status = "校准未完成：必须逐个学习并释放四个不同物理按键，同时检测 X/Y 移动和扭转滚动。"; return
         }
-        calibratedID = selectedID; deviceHasWheel = seenWheel
+        // Commit hardware mapping and proof together, not piecemeal while learning.
+        var next = config
+        next.applyCalibration(calibration)
+        let unique = candidates.filter { $0.identity == candidate.identity }.count == 1
+        next.rememberCalibration(record, unambiguous: unique)
+        do { try saveToDisk(next) } catch { status = error.localizedDescription; return }
+        config = next
+        activateCalibration(calibration, id: candidate.id)
         hid.close(); learning = nil; setMode(.idle)
-        status = "校准成功。可以保存设置并开始 20 秒试运行。"
+        status = unique ? "校准成功并已自动保存。以后重新启动无需校准。" :
+            "校准成功，但有多个无法区分的相同接口；仅本次连接有效。"
     }
     func start() {
         guard mode == .idle else { return }
@@ -189,7 +220,7 @@ final class Controller: ObservableObject {
         // Release synthetic buttons while we still own the physical HID interface.
         if wasRunning { for output in buttons.releaseAll() { emitter.send(output) } }
         hid.close(); emitter.reset(); runtimePressed.removeAll(); learning = nil
-        if wasProbe { clearCalibration() }
+        if wasProbe { restoreCalibration() }
         setMode(.idle); status = reason
     }
     private func receive(_ f: InputFrame, at time: Double) {
@@ -205,9 +236,6 @@ final class Controller: ObservableObject {
                 if let result = calibration.change(usage: usage, down: down) {
                     switch result {
                     case let .learned(position, id):
-                        if let index = config.buttons.firstIndex(where: { $0.position == position }) {
-                            config.buttons[index].usage = id
-                        }
                         learnedPositions.insert(position); learning = nil
                         status = "\(position.title)已确认 HID \(id)。请学习其余物理键。"
                     case let .retry(message): status = message
@@ -282,8 +310,14 @@ final class Controller: ObservableObject {
     }
     func resetDefaults() {
         guard mode == .idle else { return }
-        config = Configuration(); configLoadFailed = false; clearCalibration()
-        status = "已恢复默认值。请重新校准并保存。"
+        let hadCalibration = hasCalibration
+        config.resetPreferences(); configLoadFailed = false
+        if hadCalibration { config.applyCalibration(calibration) }
+        else { restoreCalibration() }
+        do {
+            try saveToDisk()
+            status = hasCalibration ? "已恢复并保存默认设置，保留硬件校准。" : "已恢复并保存默认设置；当前设备尚未校准。"
+        } catch { status = error.localizedDescription }
     }
     private func load() {
         let url = Self.configURL
@@ -293,13 +327,14 @@ final class Controller: ObservableObject {
             try decoded.validate(); config = decoded
         } catch { configLoadFailed = true; status = "配置无效，未覆盖原文件：\(error.localizedDescription)。请恢复默认值或修复配置后重启。" }
     }
-    private func saveToDisk() throws {
+    private func saveToDisk(_ value: Configuration? = nil) throws {
+        let value = value ?? config
         guard !configLoadFailed else { throw ConfigError("原配置加载失败，请先恢复默认值或修复后重启。") }
-        try config.validate()
+        try value.validate()
         let url = Self.configURL
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(config).write(to: url, options: .atomic)
+        try encoder.encode(value).write(to: url, options: .atomic)
     }
     func save() {
         guard mode == .idle else { return }
